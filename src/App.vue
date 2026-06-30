@@ -1,6 +1,11 @@
 <script setup>
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick, watch } from 'vue'
+
 import DatePicker from './components/DatePicker.vue'
+import EmptyState from './components/EmptyState.vue'
+import SuccessScreen from './components/SuccessScreen.vue'
+import PublicLivesList from './components/PublicLivesList.vue'
+import QuestionFormDialog from './components/QuestionFormDialog.vue'
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost/api'
 
@@ -81,6 +86,68 @@ const isSubmittingQuestion = ref(false)
 const submitQuestionError = ref('')
 const copySuccess = ref(false)
 
+const questionDialog = ref(false)
+const selectedLiveForQuestion = ref(null)
+
+// TikTok Embed Helper
+const loadTikTokWidget = () => {
+  nextTick(() => {
+    if (!document.getElementById('tiktok-embed-script')) {
+      const script = document.createElement('script')
+      script.id = 'tiktok-embed-script'
+      script.src = 'https://www.tiktok.com/embed.js'
+      script.async = true
+      script.onload = () => {
+        if (window.tiktokEmbed && typeof window.tiktokEmbed.lib?.render === 'function') {
+          const embeds = document.querySelectorAll('blockquote.tiktok-embed')
+          if (embeds.length > 0) {
+            window.tiktokEmbed.lib.render(Array.from(embeds))
+          }
+        }
+      }
+      document.body.appendChild(script)
+    } else {
+      if (window.tiktokEmbed && typeof window.tiktokEmbed.lib?.render === 'function') {
+        const embeds = document.querySelectorAll('blockquote.tiktok-embed')
+        if (embeds.length > 0) {
+          window.tiktokEmbed.lib.render(Array.from(embeds))
+        }
+      } else {
+        let attempts = 0
+        const interval = setInterval(() => {
+          attempts++
+          if (window.tiktokEmbed && typeof window.tiktokEmbed.lib?.render === 'function') {
+            const embeds = document.querySelectorAll('blockquote.tiktok-embed')
+            if (embeds.length > 0) {
+              window.tiktokEmbed.lib.render(Array.from(embeds))
+            }
+            clearInterval(interval)
+          } else if (attempts > 20) {
+            clearInterval(interval)
+          }
+        }, 100)
+      }
+    }
+  })
+}
+
+// Watch view/passcode changes to trigger widget reload
+watch([currentView, generatedPasscode], ([newView, newPasscode]) => {
+  if (newView === 'public' && !newPasscode) {
+    loadTikTokWidget()
+  }
+}, { immediate: true })
+
+function openQuestionDialog(live) {
+  selectedLiveForQuestion.value = live
+  selectedPublicLive.value = live
+  questionForm.value = { name: '', tiktok_handle: '', question_text: '' }
+  submitQuestionError.value = ''
+  questionDialog.value = true
+  fetchPublicQuestions()
+}
+
+
 // --- ADMIN VIEW STATE ---
 const lives = ref([])
 const selectedLive = ref(null)
@@ -91,12 +158,14 @@ const newLiveForm = ref({
   scheduled_at: '',
 })
 const isCreatingLive = ref(false)
+const isNewLiveDialogOpen = ref(false)
 const adminQuestions = ref([])
 const selectedFilter = ref('all') // 'all' | 'pending' | 'approved' | 'active' | 'archived'
 
 // --- OBS VIEW STATE ---
 const activeQuestions = ref([])
 let obsIntervalId = null
+let adminIntervalId = null
 let connectionIntervalId = null
 const becameOlderMap = {}
 
@@ -177,7 +246,21 @@ const fetchPublicLives = async () => {
     const response = await fetch(`${apiBaseUrl}/lives`)
     if (response.ok) {
       const all = await response.json()
-      publicLives.value = all.filter(l => l.status === 'scheduled' || l.status === 'active')
+      // Filter scheduled and active lives
+      let filtered = all.filter(l => l.status === 'scheduled' || l.status === 'active')
+      
+      // Sort: Active first, then scheduled by date ascending (soonest first)
+      filtered.sort((a, b) => {
+        if (a.status === 'active' && b.status !== 'active') return -1
+        if (a.status !== 'active' && b.status === 'active') return 1
+        
+        const dateA = new Date(a.scheduled_at)
+        const dateB = new Date(b.scheduled_at)
+        return dateA - dateB
+      })
+      
+      // Limit to max 3 lives
+      publicLives.value = filtered.slice(0, 3)
     } else {
       publicLives.value = []
     }
@@ -185,11 +268,6 @@ const fetchPublicLives = async () => {
     console.error('Failed to fetch lives:', error)
     publicLives.value = []
   }
-}
-
-const selectPublicLive = (live) => {
-  selectedPublicLive.value = live
-  fetchPublicQuestions()
 }
 
 const publicQuestions = ref([])
@@ -233,11 +311,10 @@ const submitQuestion = async () => {
     if (response.ok) {
       const data = await response.json()
       generatedPasscode.value = data.passcode
-      // Reset form
+      questionDialog.value = false
       questionForm.value.name = ''
       questionForm.value.tiktok_handle = ''
       questionForm.value.question_text = ''
-      fetchPublicQuestions()
     } else {
       const err = await response.json()
       submitQuestionError.value = err.message || 'Erro ao enviar pergunta.'
@@ -279,6 +356,8 @@ const shareLive = async (live) => {
 const resetSuccessScreen = () => {
   generatedPasscode.value = ''
   selectedPublicLive.value = null
+  selectedLiveForQuestion.value = null
+  fetchPublicLives()
 }
 
 // --- ADMIN VIEW FUNCTIONS ---
@@ -331,6 +410,7 @@ const createLive = async () => {
       newLiveForm.value.streamer_name = ''
       newLiveForm.value.live_url = ''
       newLiveForm.value.scheduled_at = ''
+      isNewLiveDialogOpen.value = false
       fetchAdminQuestions()
     }
   } catch (error) {
@@ -470,15 +550,15 @@ const filteredQuestions = computed(() => {
 })
 
 // --- OBS OVERLAY FUNCTIONS ---
-const hideOBSQuestion = async (questionId) => {
+const archiveOBSQuestion = async (questionId) => {
   try {
     await fetch(`${apiBaseUrl}/questions/${questionId}`, {
       method: 'PUT',
       headers: authHeaders(),
-      body: JSON.stringify({ is_hidden: true }),
+      body: JSON.stringify({ status: 'archived' }),
     })
   } catch (error) {
-    console.error('Failed to auto-hide OBS question:', error)
+    console.error('Failed to auto-archive OBS question:', error)
   }
 }
 
@@ -526,7 +606,7 @@ const fetchOBSActiveQuestion = async () => {
       for (const [idStr, becameOlderAt] of Object.entries(becameOlderMap)) {
         if (now - becameOlderAt >= 15000) {
           const id = Number(idStr)
-          hideOBSQuestion(id)
+          archiveOBSQuestion(id)
           delete becameOlderMap[idStr]
         }
       }
@@ -541,14 +621,18 @@ const initRouter = () => {
   const hash = window.location.hash
   if (hash === '#/admin') {
     currentView.value = 'admin'
+    document.body.classList.remove('obs-overlay-body')
+    document.documentElement.classList.remove('obs-overlay-html')
     fetchLives()
   } else if (hash === '#/obs') {
     currentView.value = 'obs'
     document.body.classList.add('obs-overlay-body')
+    document.documentElement.classList.add('obs-overlay-html')
     fetchOBSActiveQuestion()
   } else {
     currentView.value = 'public'
     document.body.classList.remove('obs-overlay-body')
+    document.documentElement.classList.remove('obs-overlay-html')
     selectedPublicLive.value = null
     fetchPublicLives()
   }
@@ -613,12 +697,20 @@ onMounted(() => {
       fetchOBSActiveQuestion()
     }
   }, 2000)
+
+  // Admin view polling every 3 seconds to keep questions list fresh (e.g. when auto-archived by OBS)
+  adminIntervalId = setInterval(() => {
+    if (currentView.value === 'admin' && isAuthenticated.value) {
+      fetchAdminQuestions()
+    }
+  }, 3000)
 })
 
 onUnmounted(() => {
   window.removeEventListener('hashchange', initRouter)
   clearInterval(connectionIntervalId)
   clearInterval(obsIntervalId)
+  clearInterval(adminIntervalId)
 })
 </script>
 
@@ -731,7 +823,7 @@ onUnmounted(() => {
                   size="small"
                   prepend-icon="mdi-shield-crown-outline"
                 >
-                  Painel Admin
+                  <span class="d-none d-sm-inline">Painel Admin</span>
                 </v-btn>
                 <v-btn
                   v-else
@@ -752,243 +844,55 @@ onUnmounted(() => {
         <!-- ========================================== -->
         <div v-if="currentView === 'public'">
           <!-- Success Code Screen -->
-          <v-card v-if="generatedPasscode" class="mx-auto text-center pa-6 glass-panel" max-width="600">
-            <v-avatar color="success" size="64" class="mb-4">
-              <v-icon size="36" color="white">mdi-check</v-icon>
-            </v-avatar>
-            <h2 class="text-h5 font-weight-bold mb-2 text-white">Pergunta Enviada!</h2>
-            <p class="text-body-2 text-grey-lighten-1 mb-6">
-              Sua pergunta foi cadastrada com sucesso. Copie a sua <strong>Palavra-Passe</strong> abaixo e envie no chat da live para validar sua identidade!
-            </p>
+          <SuccessScreen
+            v-if="generatedPasscode"
+            :passcode="generatedPasscode"
+            :copy-success="copySuccess"
+            @copy="copyPasscode"
+            @reset="resetSuccessScreen"
+          />
 
-            <v-card variant="outlined" color="primary" class="pa-4 mb-6 rounded-lg bg-black-opacity" style="border-style: dashed;">
-              <span class="text-caption text-uppercase text-grey-lighten-1 d-block mb-1">Sua Palavra-Passe</span>
-              <span class="text-h4 font-weight-bold text-white d-block py-2" style="letter-spacing: 0.05em;">{{ generatedPasscode }}</span>
-              <v-btn
-                @click="copyPasscode"
-                color="primary"
-                class="mt-2"
-                size="small"
-                :prepend-icon="copySuccess ? 'mdi-check' : 'mdi-content-copy'"
-              >
-                {{ copySuccess ? 'Copiado!' : 'Copiar Código' }}
-              </v-btn>
-            </v-card>
-
-            <v-btn @click="resetSuccessScreen" variant="text" color="grey-lighten-1">
-              Enviar outra pergunta
-            </v-btn>
-          </v-card>
-
-          <!-- Question Submission Form -->
           <v-row v-else>
             <v-col cols="12" md="7">
-              <v-card class="glass-panel pa-6 home-form-card">
-                <v-card-title class="d-flex align-center px-0 pb-4 text-white">
-                  <v-icon color="primary" class="mr-2">mdi-message-text-outline</v-icon>
-                  Faça sua Pergunta
-                </v-card-title>
+              <!-- TikTok Embed -->
+              <blockquote class="tiktok-embed mb-4" cite="https://www.tiktok.com/@wouerner.dev" data-unique-id="wouerner.dev" data-embed-from="embed_page" data-embed-type="creator" style="max-width:780px; min-width:288px; width: 100%; border-radius: 16px; overflow: hidden;">
+                <section>
+                  <a target="_blank" href="https://www.tiktok.com/@wouerner.dev?refer=creator_embed">@wouerner.dev</a>
+                </section>
+              </blockquote>
 
-                <!-- No lives at all -->
-                <v-card
-                  v-if="connectionStatus === 'online' && publicLives.length === 0"
-                  class="text-center pa-6 bg-transparent"
-                  variant="flat"
-                >
-                  <v-icon size="48" color="grey-lighten-1" class="mb-3">mdi-video-off-outline</v-icon>
-                  <h3 class="text-h6 text-white mb-1">Nenhuma Live Disponível</h3>
-                  <p class="text-body-2 text-grey-lighten-1">
-                    Não é possível enviar perguntas no momento. O streamer ainda não agendou ou iniciou uma live.
-                  </p>
-                </v-card>
+              <!-- Faça sua Pergunta (empty state when no lives) -->
+              <EmptyState
+                v-if="connectionStatus === 'online' && publicLives.length === 0"
+                icon="mdi-video-off-outline"
+                title="Nenhuma Live Disponível"
+                message="Não é possível enviar perguntas no momento. O streamer ainda não agendou ou iniciou uma live."
+              />
 
-                <!-- Live selection list -->
-                <div v-else-if="!selectedPublicLive">
-                  <p class="text-body-2 text-grey-lighten-1 mb-3">Selecione a live para enviar sua pergunta:</p>
-                  <v-list class="bg-transparent pa-0">
-                    <v-list-item
-                      v-for="live in publicLives"
-                      :key="live.id"
-                      class="glass-panel mb-2"
-                      @click="selectPublicLive(live)"
-                      link
-                      style="border: 1px solid rgba(255,255,255,0.05);"
-                    >
-                      <v-list-item-title class="text-white font-weight-bold">
-                        {{ live.title }}
-                        <span v-if="live.streamer_name" class="text-caption text-grey-lighten-2 font-weight-regular ml-2">por {{ live.streamer_name }}</span>
-                      </v-list-item-title>
-                      <v-list-item-subtitle class="text-grey-lighten-1">
-                        {{ formatDateTime(live.scheduled_at) }}
-                      </v-list-item-subtitle>
-                      <template v-slot:append>
-                        <div class="d-flex align-center" style="gap: 0.25rem;">
-                          <v-btn
-                            v-if="live.live_url"
-                            :href="live.live_url"
-                            target="_blank"
-                            size="x-small"
-                            icon="mdi-open-in-new"
-                            variant="text"
-                            color="grey-lighten-1"
-                            title="Abrir transmissão"
-                          ></v-btn>
-                          <v-chip
-                            size="small"
-                            :color="live.status === 'active' ? 'error' : 'primary'"
-                            variant="flat"
-                          >
-                            {{ live.status === 'active' ? 'Ao Vivo' : 'Agendada' }}
-                          </v-chip>
-                        </div>
-                      </template>
-                    </v-list-item>
-                  </v-list>
-                </div>
+              <PublicLivesList
+                :lives="publicLives"
+                :questions="publicQuestions"
+                :selected-live="selectedLiveForQuestion"
+                :user-votes="userVotes"
+                :voting-id="isVotingQuestion"
+                @ask="openQuestionDialog"
+                @vote="voteQuestion"
+              />
 
-                <!-- Question form after selecting a live -->
-                <div v-else>
-                  <v-alert
-                    color="primary"
-                    variant="tonal"
-                    class="mb-4 pa-4 rounded-lg"
-                    border="start"
-                  >
-                    <div class="d-flex justify-space-between align-center">
-                      <div>
-                        <span class="text-caption text-uppercase text-grey-lighten-1 d-block font-weight-bold">Live Selecionada</span>
-                        <span class="text-subtitle-1 text-white font-weight-bold d-block">{{ selectedPublicLive.title }}</span>
-                        <span class="text-caption text-grey-lighten-2">
-                          {{ formatDateTime(selectedPublicLive.scheduled_at) }}
-                          <template v-if="selectedPublicLive.streamer_name"> · por {{ selectedPublicLive.streamer_name }}</template>
-                        </span>
-                      </div>
-                      <div class="d-flex" style="gap: 0.5rem;">
-                        <v-btn
-                          size="small"
-                          variant="outlined"
-                          color="white"
-                          prepend-icon="mdi-share-variant"
-                          @click="shareLive(selectedPublicLive)"
-                        >
-                          Compartilhar
-                        </v-btn>
-                        <v-btn size="small" variant="outlined" color="white" @click="selectedPublicLive = null">
-                          Trocar
-                        </v-btn>
-                      </div>
-                    </div>
-                  </v-alert>
-
-                  <v-form @submit.prevent="submitQuestion">
-                    <v-text-field
-                      v-model="questionForm.name"
-                      label="Seu Nome / Apelido"
-                      placeholder="Ex: Carlos Silva"
-                      variant="outlined"
-                      required
-                      :disabled="isSubmittingQuestion"
-                      class="mb-2"
-                      density="comfortable"
-                    ></v-text-field>
-
-                    <v-text-field
-                      v-model="questionForm.tiktok_handle"
-                      label="TikTok Username (Opcional)"
-                      placeholder="Ex: @carlostiktok"
-                      variant="outlined"
-                      :disabled="isSubmittingQuestion"
-                      class="mb-2"
-                      density="comfortable"
-                      prepend-inner-icon="mdi-music-note"
-                    ></v-text-field>
-
-                    <v-textarea
-                      v-model="questionForm.question_text"
-                      label="Sua Pergunta"
-                      placeholder="Digite a sua pergunta aqui de forma clara..."
-                      variant="outlined"
-                      required
-                      maxlength="280"
-                      counter
-                      rows="3"
-                      :disabled="isSubmittingQuestion"
-                      class="mb-2"
-                      density="comfortable"
-                    ></v-textarea>
-
-                    <div v-if="submitQuestionError" class="text-error text-caption mb-3">
-                      {{ submitQuestionError }}
-                    </div>
-
-                    <v-btn
-                      type="submit"
-                      color="primary"
-                      block
-                      size="large"
-                      :loading="isSubmittingQuestion"
-                      :disabled="!questionForm.name.trim() || !questionForm.question_text.trim()"
-                      append-icon="mdi-send"
-                    >
-                      Enviar Pergunta
-                    </v-btn>
-                  </v-form>
-
-                  <!-- Public Questions List -->
-                  <div v-if="publicQuestions.length > 0" class="mt-6">
-                    <h3 class="text-subtitle-2 font-weight-bold text-grey-lighten-1 mb-3">
-                      Perguntas {{ selectedPublicLive.status === 'active' ? 'sendo exibidas' : 'selecionadas' }}
-                    </h3>
-                    <div class="d-flex flex-column" style="gap: 0.5rem;">
-                      <v-card
-                        v-for="q in publicQuestions"
-                        :key="q.id"
-                        class="pa-4 rounded-lg bg-black-opacity"
-                        variant="outlined"
-                        style="border-color: rgba(255,255,255,0.05);"
-                      >
-                        <div class="d-flex align-center mb-1">
-                          <span class="text-subtitle-2 font-weight-bold text-white">{{ q.name }}</span>
-                        </div>
-                        <p class="text-body-2 text-grey-lighten-2 mb-2">{{ q.question_text }}</p>
-                        <div class="d-flex align-center" style="gap: 0.75rem;">
-                          <v-btn
-                            size="x-small"
-                            :color="getUserVote(q.id) === 'like' ? 'success' : 'grey-darken-1'"
-                            variant="text"
-                            :loading="isVotingQuestion === q.id"
-                            :disabled="isVotingQuestion !== null"
-                            @click="voteQuestion(q.id, 'like')"
-                            class="pa-1"
-                            style="min-width: 0;"
-                          >
-                            <v-icon size="small" class="mr-1">mdi-thumb-up</v-icon>
-                            <span class="text-caption">{{ q.likes_count ?? 0 }}</span>
-                          </v-btn>
-                          <v-btn
-                            size="x-small"
-                            :color="getUserVote(q.id) === 'dislike' ? 'error' : 'grey-darken-1'"
-                            variant="text"
-                            :loading="isVotingQuestion === q.id"
-                            :disabled="isVotingQuestion !== null"
-                            @click="voteQuestion(q.id, 'dislike')"
-                            class="pa-1"
-                            style="min-width: 0;"
-                          >
-                            <v-icon size="small" class="mr-1">mdi-thumb-down</v-icon>
-                            <span class="text-caption">{{ q.dislikes_count ?? 0 }}</span>
-                          </v-btn>
-                        </div>
-                      </v-card>
-                    </div>
-                  </div>
-                </div>
-              </v-card>
+              <QuestionFormDialog
+                v-model="questionDialog"
+                :live="selectedLiveForQuestion"
+                :form="questionForm"
+                :submitting="isSubmittingQuestion"
+                :error="submitQuestionError"
+                @submit="submitQuestion"
+                @update:form="questionForm = $event"
+              />
             </v-col>
 
             <!-- Instructions Column -->
             <v-col cols="12" md="5">
-              <v-card class="glass-panel pa-6 d-flex flex-column justify-center fill-height" style="background: radial-gradient(circle at 0% 0%, rgba(139, 92, 246, 0.08) 0%, rgba(0,0,0,0) 70%), rgba(15, 17, 28, 0.7);">
+              <v-card class="glass-panel pa-6 d-flex flex-column justify-start fill-height" style="background: radial-gradient(circle at 0% 0%, rgba(139, 92, 246, 0.08) 0%, rgba(0,0,0,0) 70%), rgba(15, 17, 28, 0.7);">
                 <h2 class="text-h5 font-weight-bold text-white mb-4">Como Funciona?</h2>
                 
                 <div class="d-flex flex-column" style="gap: 1.5rem;">
@@ -1027,6 +931,10 @@ onUnmounted(() => {
               </v-card>
             </v-col>
           </v-row>
+
+          <div class="text-center mt-6 mb-2" style="font-size: 0.75rem; opacity: 0.35;">
+            Feito com 🦥
+          </div>
         </div>
 
         <!-- ========================================== -->
@@ -1089,56 +997,18 @@ onUnmounted(() => {
           <!-- Admin Sidebar (Lives management) -->
           <v-col cols="12" md="4" class="order-last order-md-first">
             <v-card class="glass-panel pa-4">
-              <h3 class="text-subtitle-1 font-weight-bold text-white mb-3">Agendar Nova Live</h3>
-              <v-form @submit.prevent="createLive" class="pb-4 mb-4" style="border-bottom: 1px solid rgba(255,255,255,0.08);">
-                <v-text-field
-                  v-model="newLiveForm.title"
-                  label="Título da Live"
-                  placeholder="Ex: Live de Sexta"
-                  variant="outlined"
-                  required
-                  density="compact"
-                  class="mb-3"
-                ></v-text-field>
-
-                <v-text-field
-                  v-model="newLiveForm.streamer_name"
-                  label="Nome do Streamer"
-                  placeholder="Ex: Admin"
-                  variant="outlined"
-                  density="compact"
-                  class="mb-3"
-                ></v-text-field>
-
-                <v-text-field
-                  v-model="newLiveForm.live_url"
-                  label="Link da Transmissão"
-                  placeholder="Ex: https://twitch.tv/seucanal"
-                  variant="outlined"
-                  density="compact"
-                  class="mb-3"
-                ></v-text-field>
-                
-                <div class="mb-3">
-                  <span class="text-caption text-grey-lighten-1 d-block mb-1">Data e Hora</span>
-                  <DatePicker
-                    v-model="newLiveForm.scheduled_at"
-                    placeholder="Selecione data e hora"
-                  />
-                </div>
-
+              <div class="d-flex justify-space-between align-center mb-3 pb-3" style="border-bottom: 1px solid rgba(255,255,255,0.08);">
+                <h3 class="text-subtitle-1 font-weight-bold text-white mb-0">Suas Lives</h3>
                 <v-btn
-                  type="submit"
                   color="primary"
-                  block
+                  variant="flat"
                   size="small"
-                  :loading="isCreatingLive"
+                  prepend-icon="mdi-plus"
+                  @click="isNewLiveDialogOpen = true"
                 >
-                  Agendar Live
+                  Nova Live
                 </v-btn>
-              </v-form>
-
-              <h3 class="text-subtitle-1 font-weight-bold text-white mb-2">Suas Lives</h3>
+              </div>
               <v-list class="bg-transparent pa-0 overflow-y-auto" style="max-height: 400px; gap: 0.5rem; display: flex; flex-direction: column;">
                 <v-list-item
                   v-for="live in lives"
@@ -1456,6 +1326,71 @@ onUnmounted(() => {
         </v-row>
       </v-container>
     </v-main>
+
+    <!-- Dialog to Schedule a New Live -->
+    <v-dialog v-model="isNewLiveDialogOpen" max-width="500px">
+      <v-card class="glass-panel pa-6">
+        <div class="d-flex justify-space-between align-center mb-4">
+          <h3 class="text-h6 font-weight-bold text-white mb-0">Agendar Nova Live</h3>
+          <v-btn
+            icon="mdi-close"
+            variant="text"
+            color="grey-lighten-1"
+            density="comfortable"
+            @click="isNewLiveDialogOpen = false"
+          ></v-btn>
+        </div>
+
+        <v-form @submit.prevent="createLive">
+          <v-text-field
+            v-model="newLiveForm.title"
+            label="Título da Live"
+            placeholder="Ex: Live de Sexta"
+            variant="outlined"
+            required
+            density="comfortable"
+            class="mb-3"
+          ></v-text-field>
+
+          <v-text-field
+            v-model="newLiveForm.streamer_name"
+            label="Nome do Streamer"
+            placeholder="Ex: Admin"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          ></v-text-field>
+
+          <v-text-field
+            v-model="newLiveForm.live_url"
+            label="Link da Transmissão"
+            placeholder="Ex: https://twitch.tv/seucanal"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          ></v-text-field>
+          
+          <div class="mb-5">
+            <span class="text-caption text-grey-lighten-1 d-block mb-1">Data e Hora</span>
+            <DatePicker
+              v-model="newLiveForm.scheduled_at"
+              placeholder="Selecione data e hora"
+            />
+          </div>
+
+          <v-btn
+            type="submit"
+            color="primary"
+            block
+            size="large"
+            :loading="isCreatingLive"
+            :disabled="!newLiveForm.title.trim() || !newLiveForm.scheduled_at"
+          >
+            Agendar Live
+          </v-btn>
+        </v-form>
+      </v-card>
+    </v-dialog>
   </v-app>
 </template>
 

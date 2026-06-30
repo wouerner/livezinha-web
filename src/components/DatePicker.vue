@@ -1,56 +1,72 @@
 <script setup>
-import { ref, onMounted, onUnmounted, watch } from 'vue'
-import flatpickr from 'flatpickr'
-import 'flatpickr/dist/flatpickr.min.css'
+import { ref, computed, watch } from 'vue'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
-  placeholder: { type: String, default: '' },
+  placeholder: { type: String, default: 'Selecione data e hora' },
 })
 
 const emit = defineEmits(['update:modelValue'])
 
-const inputRef = ref(null)
-let fp = null
+const dateModel = ref(null)
+const timeModel = ref('')
 
-onMounted(() => {
-  const nativeInput = inputRef.value?.$el?.querySelector('input')
-  if (nativeInput) {
-    fp = flatpickr(nativeInput, {
-      enableTime: true,
-      dateFormat: 'Y-m-d H:i:S',
-      time_24hr: true,
-      minuteIncrement: 5,
-      defaultHour: 20,
-      defaultMinute: 0,
-      onChange: (selectedDates, dateStr) => {
-        emit('update:modelValue', dateStr)
-      },
-    })
+function parseModel(val) {
+  if (!val) {
+    dateModel.value = null
+    timeModel.value = ''
+    return
   }
-})
-
-watch(() => props.modelValue, (val) => {
-  if (fp && val !== fp.input.value) {
-    fp.setDate(val, false)
+  const [d, t] = val.split(' ')
+  if (d && t) {
+    dateModel.value = new Date(d + 'T' + t.substring(0, 5) + ':00')
+    timeModel.value = t.substring(0, 5)
   }
-})
+}
+parseModel(props.modelValue)
 
-onUnmounted(() => {
-  if (fp) fp.destroy()
+watch(() => props.modelValue, parseModel)
+
+function formatDate(d) {
+  if (!d || isNaN(d.getTime())) return ''
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+watch([dateModel, timeModel], () => {
+  if (!dateModel.value || !timeModel.value) {
+    emit('update:modelValue', '')
+    return
+  }
+  const ds = formatDate(dateModel.value)
+  if (ds) {
+    emit('update:modelValue', `${ds} ${timeModel.value}:00`)
+  }
 })
 </script>
 
 <template>
-  <v-text-field
-    ref="inputRef"
-    :placeholder="placeholder"
-    :model-value="modelValue"
-    readonly
-    prepend-inner-icon="mdi-calendar-clock"
-    variant="outlined"
-    density="comfortable"
-    hide-details
-  />
+  <div class="d-flex ga-2">
+    <VDateInput
+      v-model="dateModel"
+      placeholder="Data"
+      prepend-icon=""
+      hide-details
+      density="comfortable"
+      variant="outlined"
+      class="flex-grow-1"
+    />
+    <v-text-field
+      v-model="timeModel"
+      type="time"
+      placeholder="Hora"
+      hide-details
+      density="comfortable"
+      variant="outlined"
+      class="flex-shrink-0"
+      style="min-width: 140px;"
+    />
+  </div>
 </template>
-
